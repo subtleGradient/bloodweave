@@ -3,6 +3,12 @@ namespace bloodweave
 pub extern service Kernels {
     fn project(device: i32, weights: [u8], input: [f32], mut output: [f32],
                rows: u64, width: u64, cols: u64) -> i32 = "bw_project"
+    fn attend(q: [f32], k: [f32], v: [f32],
+              segments: [u64], positions: [u64],
+              evo: [f32], recycle: [f32],
+              gate: [f32], null_key: [f32], ss: [f32],
+              len_bias: [f32], cnt: [f32], nb: [f32],
+              mut output: [f32], t: u64, n: u64, cross: i32) -> i32 = "bw_attend"
 }
 
 @derive(Copy)

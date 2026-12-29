@@ -4,7 +4,38 @@
 #include <string.h>
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 int bw_apple(int, const unsigned char *, const float *, float *, unsigned long, unsigned long, unsigned long);
+
+typedef struct {
+    const uint16_t *src;
+    uint32_t *dst;
+    size_t count;
+    size_t chunk;
+} bf16_ctx_t;
+
+static void bf16_worker(void *raw, size_t c) {
+    const bf16_ctx_t *ctx = (const bf16_ctx_t *)raw;
+    size_t s = c * ctx->chunk;
+    size_t e = s + ctx->chunk;
+    if (e > ctx->count) e = ctx->count;
+    const uint16_t *src = ctx->src;
+    uint32_t *dst = ctx->dst;
+    size_t i = s;
+#if defined(__aarch64__)
+    for (; i + 8 <= e; i += 8) {
+        uint16x8_t v = vld1q_u16(src + i);
+        vst1q_u32(dst + i, vshll_n_u16(vget_low_u16(v), 16));
+        vst1q_u32(dst + i + 4, vshll_n_u16(vget_high_u16(v), 16));
+    }
+#endif
+    for (; i < e; ++i) {
+        dst[i] = ((uint32_t)src[i]) << 16;
+    }
+}
 #else
 int bw_cuda(const unsigned char *, const float *, float *, unsigned long, unsigned long, unsigned long);
 #if __has_include(<openblas/cblas.h>)
@@ -13,6 +44,9 @@ int bw_cuda(const unsigned char *, const float *, float *, unsigned long, unsign
 #include <cblas.h>
 #endif
 #endif
+
+static float *g_wbuf = NULL;
+static size_t g_wcap = 0;
 
 int bw_project(int device, const unsigned char *bf, size_t bytes,
                const float *x, size_t nx, float *y, size_t ny,
@@ -25,15 +59,28 @@ int bw_project(int device, const unsigned char *bf, size_t bytes,
     if (device == 1) return bw_cuda(bf, x, y, rows, k, n);
 #endif
     if (device != 0) return 2;
-    // Keep only one FP32 projection live, even for the 12288-wide MLP.
-    float *w = malloc(k*n*sizeof(float));
-    if (!w) return 3;
-    for (size_t i = 0; i < k*n; ++i) {
-        uint32_t bits = ((uint32_t)bf[2*i] << 16) | ((uint32_t)bf[2*i+1] << 24);
-        memcpy(w+i, &bits, sizeof(bits));
+    size_t count = (size_t)k * (size_t)n;
+    if (count > g_wcap) {
+        float *nb = (float *)realloc(g_wbuf, count * sizeof(float));
+        if (!nb) return 3;
+        g_wbuf = nb;
+        g_wcap = count;
     }
+#ifdef __APPLE__
+    if (count >= 65536) {
+        const size_t chunks = 8;
+        bf16_ctx_t ctx = { (const uint16_t *)bf, (uint32_t *)g_wbuf, count, (count + chunks - 1) / chunks };
+        dispatch_apply_f(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx, bf16_worker);
+    } else {
+        bf16_ctx_t ctx = { (const uint16_t *)bf, (uint32_t *)g_wbuf, count, count };
+        bf16_worker(&ctx, 0);
+    }
+#else
+    const uint16_t *src = (const uint16_t *)bf;
+    uint32_t *dst = (uint32_t *)g_wbuf;
+    for (size_t i = 0; i < count; ++i) dst[i] = ((uint32_t)src[i]) << 16;
+#endif
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, rows, n, k,
-                1, x, k, w, k, 0, y, n);
-    free(w);
+                1.0f, x, k, g_wbuf, k, 0.0f, y, n);
     return 0;
 }

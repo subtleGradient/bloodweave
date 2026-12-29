@@ -4,10 +4,10 @@ Package {
     src: "."
     entry: "bloodweave.main"
     ffi: Ffi {
-        symbols: ["bw_project"]
-        linux: Link { c_sources: ["project.c", "cuda.c"], libs: ["openblas", "dl"] }
+        symbols: ["bw_project", "bw_attend"]
+        linux: Link { c_sources: ["project.c", "attend.c", "cuda.c"], libs: ["openblas", "dl", "m"] }
         macos: Link {
-            c_sources: ["project.c", "apple.m"]
+            c_sources: ["project.c", "attend.c", "apple.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["Accelerate", "Foundation", "Metal", "CoreML"]
         }

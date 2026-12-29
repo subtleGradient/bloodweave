@@ -1,31 +1,11 @@
 namespace bloodweave
 
-pub fn attend(w: Map<str, Vec<f32>>, layer: u64, q: Vec<f32>, k: Vec<f32>, v: Vec<f32>, segments: Vec<u64>, positions: Vec<u64>, evo: Vec<f32>, recycle: Vec<f32>, cross: bool) -> Vec<f32> {
+pub fn attend(w: Map<str, Vec<f32>>, layer: u64, q: Vec<f32>, k: Vec<f32>, v: Vec<f32>, segments: Vec<u64>, positions: Vec<u64>, evo: Vec<f32>, recycle: Vec<f32>, cross: bool) -> Vec<f32> needs { Kernels } {
     let t = segments.len()
     assert positions.len() == t && q.len() == t * 4096 && k.len() == t * 1024 && v.len() == t * 1024
     let n: u64 = 0
     for s in segments { n = std.num.max(n, s) }
     assert (evo.is_empty() || evo.len() == n * n) && (recycle.is_empty() || recycle.len() == n * n)
-    let counts: Vec<u64> = Vec.filled(n + 1, 0)
-    for s in segments { counts[s] += 1 }
-    let qr = q.clone()
-    let kr = k.clone()
-    for i in 0..t {
-        for d in 0..64 {
-            let angle = positions[i].to_f64().to_f32() * std.f32.pow(1000000.0, -(d.to_f64().to_f32()) / 64.0)
-            let (sn, cs) = std.f32.sin_cos(angle)
-            for h in 0..32 {
-                let p = i * 4096 + h * 128 + d
-                qr[p] = q[p] * cs - q[p + 64] * sn
-                qr[p + 64] = q[p + 64] * cs + q[p] * sn
-            }
-            for h in 0..8 {
-                let p = i * 1024 + h * 128 + d
-                kr[p] = k[p] * cs - k[p + 64] * sn
-                kr[p + 64] = k[p + 64] * cs + k[p] * sn
-            }
-        }
-    }
     let gate: Vec<f32> = []
     let null: Vec<f32> = []
     let ss: Vec<f32> = []
@@ -43,121 +23,69 @@ pub fn attend(w: Map<str, Vec<f32>>, layer: u64, q: Vec<f32>, k: Vec<f32>, v: Ve
         assert gate.len() == 32 && null.len() == 4096 && ss.len() == 32 && len.len() == 32 && cnt.len() == 32 && nb.len() == 32
     }
     let out: Vec<f32> = Vec.filled(t * 4096, 0.0)
-    let scores: Vec<f32> = Vec.filled(t, 0.0)
-    let scale: f32 = 0.08838834764831845
-    for i in 0..t {
-        for h in 0..32 {
-            let qbase = i * 4096 + h * 128
-            let kh = (h / 4) * 128
-            let maximum: f32 = std.f32.NEG_INFINITY
-            for j in 0..(i + 1) {
-                if segments[j] == 0 || segments[j] == segments[i] {
-                    let score: f32 = 0.0
-                    for d in 0..128 { score += qr[qbase + d] * kr[j * 1024 + kh + d] }
-                    scores[j] = score * scale
-                    maximum = std.f32.max(maximum, scores[j])
-                }
-            }
-            let sum: f32 = 0.0
-            for j in 0..(i + 1) {
-                if segments[j] == 0 || segments[j] == segments[i] {
-                    let p = std.f32.exp(scores[j] - maximum)
-                    sum += p
-                    for d in 0..128 { out[qbase + d] += p * v[j * 1024 + kh + d] }
-                }
-            }
-            for d in 0..128 { out[qbase + d] /= sum }
-            if cross && segments[i] > 0 {
-                let foreign = t - counts[0] - counts[segments[i]]
-                if foreign > 0 {
-                    let logt = std.f32.ln(foreign.to_f64().to_f32())
-                    let mult = std.f32.exp(1.5 * std.f32.tanh(ss[h] * logt / 1.5))
-                    let sink: f32 = 0.0
-                    for d in 0..128 { sink += q[qbase + d] * null[h * 128 + d] }
-                    sink = sink * scale * mult + cnt[h] * logt - nb[h]
-                    let maxc = sink
-                    for j in 0..t {
-                        if segments[j] > 0 && segments[j] != segments[i] {
-                            let score: f32 = 0.0
-                            for d in 0..128 { score += q[qbase + d] * k[j * 1024 + kh + d] }
-                            let loglen = std.f32.ln(counts[segments[j]].to_f64().to_f32() / 64.0)
-                            score = score * scale * mult - len[h] * loglen
-                            let ix = (segments[i] - 1) * n + segments[j] - 1
-                            if !evo.is_empty() { score += evo[ix] }
-                            if !recycle.is_empty() { score += recycle[ix] }
-                            scores[j] = score
-                            maxc = std.f32.max(maxc, score)
-                        }
-                    }
-                    let denom = std.f32.exp(sink - maxc)
-                    for j in 0..t {
-                        if segments[j] > 0 && segments[j] != segments[i] {
-                            scores[j] = std.f32.exp(scores[j] - maxc)
-                            denom += scores[j]
-                        }
-                    }
-                    let g = std.f32.tanh(gate[h]) / denom
-                    for j in 0..t {
-                        if segments[j] > 0 && segments[j] != segments[i] {
-                            let p = scores[j] * g
-                            for d in 0..128 { out[qbase + d] += p * v[j * 1024 + kh + d] }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let code = Kernels.attend(
+        q, k, v, segments, positions, evo, recycle,
+        gate, null, ss, len, cnt, nb,
+        mut out, t, n, if cross { 1 } else { 0 }
+    )
+    assert code == 0
     out
 }
 
 test "causal segment attention and header" {
-    let q: Vec<f32> = Vec.filled(4 * 4096, 0.0)
-    let k: Vec<f32> = Vec.filled(4 * 1024, 0.0)
-    let v: Vec<f32> = Vec.filled(4 * 1024, 0.0)
-    for h in 0..8 {
-        v[h * 128] = 2.0
-        v[1024 + h * 128] = 4.0
-        v[2048 + h * 128] = 8.0
-        v[3072 + h * 128] = 16.0
+    provide { Kernels } {
+        let q: Vec<f32> = Vec.filled(4 * 4096, 0.0)
+        let k: Vec<f32> = Vec.filled(4 * 1024, 0.0)
+        let v: Vec<f32> = Vec.filled(4 * 1024, 0.0)
+        for h in 0..8 {
+            v[h * 128] = 2.0
+            v[1024 + h * 128] = 4.0
+            v[2048 + h * 128] = 8.0
+            v[3072 + h * 128] = 16.0
+        }
+        let out = attend(Map.new(), 0, q, k, v, [0, 1, 2, 1], [0, 0, 0, 1], [], [], false)
+        assert (out[0] - 2.0).abs() < 0.001
+        assert (out[4096] - 3.0).abs() < 0.001
+        assert (out[8192] - 5.0).abs() < 0.001
+        assert (out[12288] - 7.333333).abs() < 0.001
     }
-    let out = attend(Map.new(), 0, q, k, v, [0, 1, 2, 1], [0, 0, 0, 1], [], [], false)
-    assert (out[0] - 2.0).abs() < 0.001
-    assert (out[4096] - 3.0).abs() < 0.001
-    assert (out[8192] - 5.0).abs() < 0.001
-    assert (out[12288] - 7.333333).abs() < 0.001
 }
 
 test "cross sink bias and immutable header" {
-    let w: Map<str, Vec<f32>> = Map.new()
-    w.insert("backbone.layers.0.self_attn.weave_cross_gate", Vec.filled(32, 1.0))
-    w.insert("backbone.layers.0.self_attn.weave_null_key", Vec.filled(4096, 0.0))
-    w.insert("backbone.layers.0.self_attn.weave_ssmax_scale", Vec.filled(32, 0.0))
-    w.insert("backbone.layers.0.self_attn.weave_len_bias", Vec.filled(32, 0.0))
-    w.insert("backbone.layers.0.self_attn.weave_null_cnt", Vec.filled(32, 0.0))
-    w.insert("backbone.layers.0.self_attn.weave_null_bias", Vec.filled(32, 0.0))
-    let q: Vec<f32> = Vec.filled(3 * 4096, 0.0)
-    let k: Vec<f32> = Vec.filled(3 * 1024, 0.0)
-    let v: Vec<f32> = Vec.filled(3 * 1024, 0.0)
-    v[0] = 2.0
-    v[1024] = 4.0
-    v[2048] = 8.0
-    let bias: Vec<f32> = [0.0, 1.0986123, 0.0, 0.0]
-    let out = attend(w, 0, q, k, v, [0, 1, 2], [0, 0, 0], bias, [], true)
-    assert (out[0] - 2.0).abs() < 0.001
-    assert (out[4096] - (3.0 + 6.0 * std.f32.tanh(1.0))).abs() < 0.001
-    assert (out[8192] - (5.0 + 2.0 * std.f32.tanh(1.0))).abs() < 0.001
+    provide { Kernels } {
+        let w: Map<str, Vec<f32>> = Map.new()
+        w.insert("backbone.layers.0.self_attn.weave_cross_gate", Vec.filled(32, 1.0))
+        w.insert("backbone.layers.0.self_attn.weave_null_key", Vec.filled(4096, 0.0))
+        w.insert("backbone.layers.0.self_attn.weave_ssmax_scale", Vec.filled(32, 0.0))
+        w.insert("backbone.layers.0.self_attn.weave_len_bias", Vec.filled(32, 0.0))
+        w.insert("backbone.layers.0.self_attn.weave_null_cnt", Vec.filled(32, 0.0))
+        w.insert("backbone.layers.0.self_attn.weave_null_bias", Vec.filled(32, 0.0))
+        let q: Vec<f32> = Vec.filled(3 * 4096, 0.0)
+        let k: Vec<f32> = Vec.filled(3 * 1024, 0.0)
+        let v: Vec<f32> = Vec.filled(3 * 1024, 0.0)
+        v[0] = 2.0
+        v[1024] = 4.0
+        v[2048] = 8.0
+        let bias: Vec<f32> = [0.0, 1.0986123, 0.0, 0.0]
+        let out = attend(w, 0, q, k, v, [0, 1, 2], [0, 0, 0], bias, [], true)
+        assert (out[0] - 2.0).abs() < 0.001
+        assert (out[4096] - (3.0 + 6.0 * std.f32.tanh(1.0))).abs() < 0.001
+        assert (out[8192] - (5.0 + 2.0 * std.f32.tanh(1.0))).abs() < 0.001
+    }
 }
 
 test "rope rotates split halves at reset positions" {
-    let q: Vec<f32> = Vec.filled(2 * 4096, 0.0)
-    let k: Vec<f32> = Vec.filled(2 * 1024, 0.0)
-    let v: Vec<f32> = Vec.filled(2 * 1024, 0.0)
-    q[4096] = 1.0
-    k[0] = 1.0
-    k[1024] = 1.0
-    v[0] = 1.0
-    let out = attend(Map.new(), 0, q, k, v, [1, 1], [0, 1], [], [], false)
-    let expected = std.f32.exp(std.f32.cos(1.0) * 0.08838834764831845)
-    let expected = expected / (expected + std.f32.exp(0.08838834764831845))
-    assert (out[4096] - expected).abs() < 0.0001
+    provide { Kernels } {
+        let q: Vec<f32> = Vec.filled(2 * 4096, 0.0)
+        let k: Vec<f32> = Vec.filled(2 * 1024, 0.0)
+        let v: Vec<f32> = Vec.filled(2 * 1024, 0.0)
+        q[4096] = 1.0
+        k[0] = 1.0
+        k[1024] = 1.0
+        v[0] = 1.0
+        let out = attend(Map.new(), 0, q, k, v, [1, 1], [0, 1], [], [], false)
+        let expected = std.f32.exp(std.f32.cos(1.0) * 0.08838834764831845)
+        let expected = expected / (expected + std.f32.exp(0.08838834764831845))
+        assert (out[4096] - expected).abs() < 0.0001
+    }
 }
